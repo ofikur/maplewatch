@@ -1,5 +1,4 @@
-import base64, json, gzip, httpx, re
-from urllib.parse import urlparse, parse_qs, quote_plus
+import base64, json, gzip, httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -94,67 +93,6 @@ async def _fetch_raw_episodes(anilist_id: int) -> dict:
         _deep_translate(data)
         return data
 
-
-async def get_title_from_anilist(anilist_id: int) -> str:
-    query = """
-    query ($id: Int) {
-        Media(id: $id, type: ANIME) {
-            title { romaji english }
-        }
-    }
-    """
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        try:
-            res = await client.post("https://graphql.anilist.co", json={"query": query, "variables": {"id": anilist_id}})
-            data = res.json()
-            title = data.get("data", {}).get("Media", {}).get("title", {})
-            return title.get("english") or title.get("romaji") or ""
-        except Exception:
-            return ""
-
-async def scrape_yoredesu(title: str) -> list:
-    if not title: return []
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            search_url = f"https://yoredesu.blogspot.com/search?q={quote_plus(title)}"
-            res = await client.get(search_url)
-            
-            post_match = re.search(r'href=["\'](https://yoredesu\.blogspot\.com/\d{4}/\d{2}/[^"\']+\.html)["\']', res.text)
-            if not post_match:
-                return []
-            post_url = post_match.group(1)
-            
-            # 2. Open that post page
-            post_res = await client.get(post_url)
-            
-            links = re.findall(r'href=["\']([^"\']*type=single(?:&amp;|&)link=[^"\']+)["\']', post_res.text)
-            
-            episodes = []
-            seen = set()
-            ep_num = 1
-            for link in links:
-                link = link.replace("&amp;", "&")
-                parsed = urlparse(link)
-                qs = parse_qs(parsed.query)
-                encoded_link = qs.get("link", [""])[0]
-                
-                if encoded_link and encoded_link not in seen:
-                    seen.add(encoded_link)
-                    episodes.append({
-                        "id": f"eps:{encoded_link}",
-                        "number": ep_num,
-                        "title": f"Episode {ep_num} (Indo Sub)",
-                        "image": "",
-                        "description": "Indo Sub by AnimeIndo/Yoredesu",
-                        "filler": False
-                    })
-                    ep_num += 1
-            return episodes
-    except Exception as e:
-        print(f"Scrape Error: {e}")
-        return []
-
-
 @app.get("/", response_class=JSONResponse)
 async def home():
     return {
@@ -164,30 +102,15 @@ async def home():
 
 @app.get("/episodes/{anilist_id}")
 async def get_episodes(anilist_id: int):
-    try:
-        data = await _fetch_raw_episodes(anilist_id)
-    except Exception:
-        data = {"providers": {}}
-
-    anime_title = await get_title_from_anilist(anilist_id)
-    indo_eps = await scrape_yoredesu(anime_title)
-    if indo_eps:
-        if "providers" not in data:
-            data["providers"] = {}
-        data["providers"]["animeindo"] = {
-            "episodes": {
-                "indo": indo_eps
-            }
-        }
-        
+    data = await _fetch_raw_episodes(anilist_id)
     return _inject_source_slugs(data, anilist_id)
 
 @app.get("/sources")
 async def get_sources(
-    episodeId: str = Query(..., description="Raw episode ID from /episodes"),
-    provider: str = Query(..., description="Provider: kiwi, arc, zoro, etc."),
-    anilistId: int = Query(..., description="AniList ID"),
-    category: str = Query("sub", description="sub or dub"),
+    episodeId: str = Query(..., description="ID episode mentah dari /episodes"),
+    provider: str = Query(..., description="Provider: kiwi, arc, zoro, dll"),
+    anilistId: int = Query(..., description="ID AniList"),
+    category: str = Query("sub", description="sub atau dub"),
 ):
     enc_id = base64.urlsafe_b64encode(episodeId.encode()).decode().rstrip('=')
     payload = {
@@ -211,38 +134,6 @@ async def get_sources(
 
 @app.get("/watch/{provider}/{anilist_id}/{category}/{slug}")
 async def get_watch_sources(provider: str, anilist_id: int, category: str, slug: str):
-    
-    if provider == "animeindo":
-        anime_title = await get_title_from_anilist(anilist_id)
-        indo_eps = await scrape_yoredesu(anime_title)
-        
-        ep_num_str = slug.split("-")[-1]
-        target_ep = next((ep for ep in indo_eps if str(ep["number"]) == ep_num_str), None)
-        
-        if not target_ep:
-            raise HTTPException(status_code=404, detail=f"Indo episode slug '{slug}' not found")
-            
-        encoded_link = target_ep["id"].split(":", 1)[1]
-        try:
-            encoded_link += "=" * ((4 - len(encoded_link) % 4) % 4)
-            decoded_url = base64.b64decode(encoded_link).decode('utf-8')
-        except Exception:
-            raise HTTPException(status_code=500, detail="Failed to decode Base64 video link")
-            
-        return {
-            "streams": [
-                {
-                    "url": decoded_url,
-                    "type": "mp4" if ".mp4" in decoded_url.lower() else "hls",
-                    "server": "AnimeIndo",
-                    "referer": "https://yoredesu.blogspot.com/"
-                }
-            ],
-            "subtitles": [],
-            "intro": {"start": 0, "end": 0},
-            "outro": {"start": 0, "end": 0}
-        }
-
     data = await _fetch_raw_episodes(anilist_id)
     prov_data = data.get("providers", {}).get(provider, {})
     ep_list = prov_data.get("episodes", {}).get(category, [])
